@@ -1,0 +1,61 @@
+# Fork-only experiment: does branch protection reject testsuite-action's badge push? Not for upstream.
+name: Badge push vs branch protection
+on:
+  push:
+    branches: [test/badge-protection]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [badges-ctl, badges-noforce, badges-check, badges-both]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BADGE_BRANCH: ${{ matrix.branch }}-${{ github.run_id }}
+      ON_DEFAULT_BRANCH: "true"
+      RUN_EXIT_CODE: "0"
+    steps:
+      - name: The action's publish script at the pinned commit
+        run: |
+          curl -fsSL -o publish_badge.sh https://raw.githubusercontent.com/lfn-cnti/testsuite-action/3c0e163c/scripts/publish_badge.sh
+          chmod +x publish_badge.sh
+          mkdir -p badge
+          echo '<svg xmlns="http://www.w3.org/2000/svg"><text>test</text></svg>' > badge/cnti-badge.svg
+          echo '{"schemaVersion":1,"label":"CNTi essential","message":"18/19","color":"green"}' > badge/cnti-badge.json
+      - name: Publish 1 (nf-a, the branch does not exist yet)
+        run: BADGE_SOURCE_DIR=badge BADGE_NAME=nf-a ./publish_badge.sh 2>&1 | tee p1.log
+      - name: Publish 2 (nf-b, the branch exists)
+        run: BADGE_SOURCE_DIR=badge BADGE_NAME=nf-b ./publish_badge.sh 2>&1 | tee p2.log
+      - name: The same push as the script, with git's error shown
+        run: |
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git init -q -b "$BADGE_BRANCH" t && cd t
+          git config user.name ci; git config user.email ci@example.invalid
+          git fetch -q --depth 1 "$remote" "refs/heads/$BADGE_BRANCH" && tip=$(git rev-parse FETCH_HEAD) || tip=""
+          [ -n "$tip" ] && git read-tree "$tip" && git checkout-index -a -f
+          mkdir -p nf-c && cp ../badge/* nf-c/ && git add -A && git commit -q -m "orphan nf-c"
+          echo "tip before: ${tip:-none}"
+          git push --force-with-lease="refs/heads/$BADGE_BRANCH:$tip" "$remote" "HEAD:refs/heads/$BADGE_BRANCH" 2>&1 | sed "s/${GH_TOKEN}/***/g" | tee ../orphan.log || true
+      - name: A fast-forward push (new commit on the tip)
+        run: |
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git clone -q --depth 1 --branch "$BADGE_BRANCH" "$remote" ff 2>/dev/null || { echo "no branch"; exit 0; }
+          cd ff; git config user.name ci; git config user.email ci@example.invalid
+          mkdir -p nf-d && cp ../badge/* nf-d/ && git add -A && git commit -q -m "fast-forward nf-d"
+          git push "$remote" HEAD 2>&1 | sed "s/${GH_TOKEN}/***/g" | tee ../ff.log || true
+      - name: Result
+        if: always()
+        run: |
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git init -q r && cd r
+          if git fetch -q "$remote" "refs/heads/$BADGE_BRANCH" 2>/dev/null; then files=$(git ls-tree -r --name-only FETCH_HEAD | grep -o '^nf-[a-d]' | sort -u | tr '\n' ' '); else files="(no branch)"; fi
+          cd ..
+          p1=$(grep -q 'Badge published' p1.log && echo published || echo rejected)
+          p2=$(grep -q 'Badge published' p2.log && echo published || echo rejected)
+          orphan=$(grep -E 'remote: error|rejected|protected|GH0|->' orphan.log | head -3 | tr '\n' ' ')
+          ff=$(grep -E 'remote: error|rejected|protected|GH0|->' ff.log 2>/dev/null | head -3 | tr '\n' ' ')
+          echo "RESULT ${{ matrix.branch }} | publish1=$p1 | publish2=$p2 | branch has: $files | orphan push: $orphan | fast-forward push: $ff" | tee -a "$GITHUB_STEP_SUMMARY"
